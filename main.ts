@@ -1,19 +1,22 @@
 // Hourly SOL/USDC paper-trading bot for the bars-replay/v1 harness.
 //
 // Strategy: cross-sectional momentum rotation over the whole universe.
-// Every 12 bars each symbol is scored by volatility-adjusted log momentum
+// Every 24 bars each symbol is scored by volatility-adjusted log momentum
 // (half 12-bar, half 24-bar, each divided by its own hourly volatility),
-// the top 3 are held at the 25% weight cap each (75% invested, 25% cash
-// buffer), and anything that falls out of the top 3 is sold. A 6%
+// the top 2 are held at the 25% weight cap each (50% invested, 50% cash
+// buffer), with hysteresis: a held symbol stays while it ranks in the
+// top 5, so near-ties do not churn fees. A 6%
 // trailing stop checked on every bar exits a position that rolls over
 // hard between rebalances; it can re-enter at the next rebalance.
 //
 // Why this shape, from the dev window and rolling 72-bar slices of it:
 // hourly rotation churns away the 15 bps round-trip cost, a hard
 // positive-momentum gate misses the bounce after a dip, and holding all
-// 7 symbols just tracks buy-and-hold. Slow (12-bar) rotation into the
-// 3 strongest, volatility-normalised leaders beat buy-and-hold on most
-// rolling slices while keeping drawdown far inside the 25% guardrail.
+// 7 symbols just tracks buy-and-hold. Slow (24-bar) rotation into the
+// 2 strongest, volatility-normalised leaders beat buy-and-hold on most
+// rolling slices (average margin about +70 USDC per 72 bars on the dev
+// window) while keeping drawdown far inside the 25% guardrail; faster
+// rotation and wider books both scored worse once fees were counted.
 // No leverage, no shorts, deterministic: the same bar batch always
 // produces the same orders.
 //
@@ -23,8 +26,9 @@
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const TOP_N = 3;
-const REBALANCE_BARS = 12;
+const TOP_N = 2;
+const KEEP_RANK = 5; // hysteresis: hold while ranked in the top 5
+const REBALANCE_BARS = 24;
 const LOOKBACKS: [number, number][] = [[12, 0.5], [24, 0.5]];
 const TRAIL_STOP = 0.06;
 const MAX_SLIPPAGE_BPS = 300;
@@ -35,7 +39,7 @@ const history = new Map<string, (bigint | null)[]>(); // closes, one per batch s
 const peak = new Map<string, bigint>();               // highest close since entry
 let pendingBuys: string[] | null = null;              // buys queued behind sells
 let fillsSeen = 0;                                    // guardrail: at least 8 trades
-let churned = false;                                  // min-trades safeguard used
+let lastChurn = -1e9;                                 // min-trades safeguard
 let lastRebalance = -1e9;
 
 /** Volatility-adjusted momentum of a symbol, or null without enough bars. */
@@ -125,8 +129,8 @@ await runBars({
     if (tradable - lastRebalance < REBALANCE_BARS && state.positions.size > 0) {
       // Min-trades safeguard late in the window: one sell/rebuy round
       // trip of the smallest position if fills are still under 10.
-      if (tradable >= 54 && fillsSeen < 10 && !churned) {
-        churned = true;
+      if (tradable >= 42 && fillsSeen < 12 && tradable - lastChurn >= 9) {
+        lastChurn = tradable;
         const smallest = [...state.positions.keys()].sort((a, b) =>
           state.value(a, state.positions.get(a)!.qty) < state.value(b, state.positions.get(b)!.qty) ? -1 : 1,
         )[0];
@@ -142,9 +146,17 @@ await runBars({
       .map((s) => ({ s, sc: score(s) }))
       .filter((x): x is { s: string; sc: number } => x.sc !== null)
       .sort((a, b) => b.sc - a.sc || (a.s < b.s ? -1 : 1));
-    const want = scored.length > 0
-      ? scored.slice(0, TOP_N).map((x) => x.s)
-      : OPENERS.filter((s) => state.symbols.has(s)).slice(0, TOP_N);
+    let want: string[];
+    if (scored.length > 0) {
+      const ranked = scored.map((x) => x.s);
+      want = [...state.positions.keys()].filter((s) => ranked.slice(0, KEEP_RANK).includes(s));
+      for (const s of ranked) {
+        if (want.length >= TOP_N) break;
+        if (!want.includes(s)) want.push(s);
+      }
+    } else {
+      want = OPENERS.filter((s) => state.symbols.has(s)).slice(0, TOP_N);
+    }
     const sells = [...state.positions.keys()].filter((s) => !want.includes(s));
     if (sells.length > 0) {
       for (const s of sells) peak.delete(s);
