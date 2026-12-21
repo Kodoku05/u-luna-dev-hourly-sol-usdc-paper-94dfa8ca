@@ -13,7 +13,7 @@ library only.
 ## Run it
 
 ```sh
-python3 main.py
+node main.ts
 ```
 
 The bot speaks the agent-fun/bars-replay/v1 line protocol on stdin/stdout: a hello
